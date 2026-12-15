@@ -16,7 +16,12 @@ import {
   type ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
 
-type Block = { type: 'compaction'; content: string; signature: string };
+type Block = {
+  type: 'compaction';
+  content: string;
+  signature: string;
+  tool_changes?: { tool?: { name?: string; server_name?: string; definition?: { name?: string } } }[] | null;
+};
 type Item = { type: 'compaction'; encrypted_content: string };
 type User = { role: 'user'; content: { type: string; text?: string }[] };
 type Input = (User | Item | { role?: string; type?: string })[];
@@ -75,7 +80,19 @@ export function checkpoint(entry: CompactionEntry) {
   if (!saved?.native) return null;
   const summary = convertToLlm(sessionEntryToContextMessages(entry)).at(-1);
   if (summary?.role !== 'user') return null;
-  if ('block' in saved.window && saved.window.block.content !== entry.summary) return null;
+  if ('block' in saved.window) {
+    const block = saved.window.block;
+    if (block.content !== entry.summary) return null;
+    // Claude also embeds tool changes inside the signed checkpoint. It must be
+    // replayed verbatim or not at all. Keep Pi's existing text for legacy cuts.
+    if (
+      block.tool_changes?.some(({ tool }) => {
+        if (tool?.server_name && tool.server_name !== 'pi') return false;
+        const name = tool?.name ?? tool?.definition?.name;
+        return name === 'recall' || name === 'mcp__pi__recall';
+      })
+    ) return null;
+  }
   return { ...saved, id: entry.id, text: contentText(summary.content), summary: entry.summary };
 }
 

@@ -14,7 +14,7 @@ import {
   SessionManager,
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
-import { deferred } from '../src/native.ts';
+import { checkpoint, deferred, route } from '../src/native.ts';
 
 const codex = { ...getBuiltinModel('openai-codex', 'gpt-6-luna'), contextWindow: 10000 };
 const claude = {
@@ -497,6 +497,61 @@ test('prompt replay respects zero, short tails, small windows and the default bu
     assert.deepEqual(lengths, budget ? [budget * 4] : []);
   }
 });
+
+test('signed fallback matches tool identities, not summary prose or another MCP server', () => {
+  const summary = 'Use recall if available.';
+  const read = (tool_changes) => checkpoint({
+    type: 'compaction', id: 'legacy', timestamp: new Date().toISOString(), summary,
+    details: { native: route(claude), window: { block: { ...block, content: summary, tool_changes } } },
+  });
+  const mcp = (server_name) => ({ type: 'tool_removal', tool: { type: 'mcp_tool_reference', server_name, name: 'recall' } });
+  for (const changes of [null, [], [mcp('other')]]) assert.deepEqual(read(changes).window.block.tool_changes, changes);
+  assert.equal(read([mcp('pi')]), null);
+  assert.equal(read([{ type: 'tool_addition', tool: { type: 'tool_definition', definition: { name: 'recall' } } }]), null);
+});
+
+for (const model of [claude, anthropic]) {
+  for (const [type, name] of [
+    ['tool_removal', 'recall'],
+    ['tool_addition', 'mcp__pi__recall'],
+    ['tool_addition', 'history_file'],
+  ]) {
+    test(`${model.provider}: saved signed block with ${type} of ${name} after reload`, async (t) => {
+      const saved = {
+        ...block, content: 'Summary of earlier work', encrypted_content: 'opaque-test',
+        tool_changes: [{ type, tool: { type: 'tool_reference', name } }],
+      };
+      const f = await fixture(t, model, {
+        enabled: false,
+        seed(sm) {
+          sm.appendMessage(user('Earlier task'));
+          sm.appendCompaction(saved.content, null, 50000, {
+            native: route(model), window: { block: structuredClone(saved) },
+          });
+        },
+      });
+      const session = await f.reopen(model);
+      await session.reload();
+      await session.prompt('Continue.');
+      assert.deepEqual(f.sent[0].tools, ['history_file']);
+      assert.match(JSON.stringify(f.sent[0]), /Retained answer/);
+      assert.deepEqual(getLatestCompactionEntry(session.sessionManager.getBranch()).details.window.block, saved);
+      await session.compact();
+      assert.equal(f.native.length, 1);
+      for (const request of [f.sent[0], f.native[0].request]) {
+        const first = (request.frames?.[0].message ?? request.messages[0]).content[0];
+        if (name === 'history_file') assert.deepEqual(first, saved);
+        else {
+          assert.equal(first.type, 'text');
+          assert.match(first.text, /Summary of earlier work/);
+          assert.doesNotMatch(JSON.stringify(request), /opaque-test|tool_changes|signed-test/);
+        }
+      }
+      await session.prompt('Use the fresh checkpoint.');
+      assert.deepEqual((f.sent[1].frames?.[0].message ?? f.sent[1].messages[0]).content[0], block);
+    });
+  }
+}
 
 test('anthropic: a repeated cut summarizes the signed block outside message threads', async (t) => {
   const f = await fixture(t, anthropic, { enabled: false });
