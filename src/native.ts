@@ -20,7 +20,7 @@ type Block = {
   type: 'compaction';
   content: string;
   signature: string;
-  tool_changes?: { tool?: { name?: string; server_name?: string; definition?: { name?: string } } }[] | null;
+  tool_changes?: { type: string; tool?: { name?: string; server_name?: string } }[] | null;
 };
 type Item = { type: 'compaction'; encrypted_content: string };
 type User = { role: 'user'; content: { type: string; text?: string }[] };
@@ -80,20 +80,8 @@ export function checkpoint(entry: CompactionEntry) {
   if (!saved?.native) return null;
   const summary = convertToLlm(sessionEntryToContextMessages(entry)).at(-1);
   if (summary?.role !== 'user') return null;
-  if ('block' in saved.window) {
-    const block = saved.window.block;
-    if (block.content !== entry.summary) return null;
-    // Claude also embeds tool changes inside the signed checkpoint. It must be
-    // replayed verbatim or not at all. Keep Pi's existing text for legacy cuts.
-    if (
-      block.tool_changes?.some(({ tool }) => {
-        if (tool?.server_name && tool.server_name !== 'pi') return false;
-        const name = tool?.name ?? tool?.definition?.name;
-        return name === 'recall' || name === 'mcp__pi__recall';
-      })
-    ) return null;
-  }
-  return { ...saved, id: entry.id, text: contentText(summary.content), summary: entry.summary };
+  if ('block' in saved.window && saved.window.block.content !== entry.summary) return null;
+  return { ...saved, id: entry.id, text: contentText(summary.content), summary: entry.summary, disabled: false };
 }
 
 function addCompactionBeta(body: Request) {
@@ -104,22 +92,53 @@ function isUser(item: object): item is User {
   return 'role' in item && item.role === 'user';
 }
 
+// Signed changes must be replayed verbatim. Keep Pi's text if the current
+// loadout cannot substantiate the references, removals or inline definitions.
+function compatible(pi: ExtensionAPI, block: Block) {
+  if (!block.tool_changes?.length) return true;
+  const active = new Set(pi.getActiveTools());
+  return block.tool_changes.every(({ type, tool }) =>
+    type === 'tool_addition' && tool?.name && (!tool.server_name || tool.server_name === 'pi') &&
+    active.has(tool.name.replace(/^mcp__pi__/, '')));
+}
+
+export function readable(text: unknown): text is string {
+  return typeof text === 'string' && !!text.trim() && !isDeferred(text.trim());
+}
+
+// Only attribute a provider validation error to a checkpoint actually sent.
+export function rejected(message: AssistantMessage, saved: Details) {
+  if (message.stopReason !== 'error' || message.content.length) return false;
+  const [provider, api, , model] = JSON.parse(saved.native);
+  if (message.provider !== provider || message.api !== api || message.model !== model) return false;
+  const error = message.errorMessage ?? '';
+  if ('item' in saved.window) return /\binvalid_encrypted_content\b|encrypted content.{0,80}could not be verified/i.test(error);
+  return /tool_changes\b.*tool_reference_unresolved|\b(?:invalid|expired) compaction (?:block|signature)\b|compaction.{0,40}invalid signature/i.test(error);
+}
+
 // Match Pi's summary, not a user message another extension may have prepended.
-export function restore(payload: unknown, model: Model<Api>, saved: ReturnType<typeof checkpoint>) {
-  if (!saved || saved.native !== route(model)) return;
+export function restore(pi: ExtensionAPI, payload: unknown, model: Model<Api>, saved: ReturnType<typeof checkpoint>) {
+  if (!saved || saved.disabled || saved.native !== route(model)) return;
   const body = payload as Request;
   const { frames, messages, api, input, model: target } = body;
-  if (target !== undefined && target !== model.id) return;
+  if (target !== undefined && target !== model.id) return 'item' in saved.window ? false : undefined;
   const { window, text } = saved;
   if ('block' in window) {
     const content = (api === model.api ? frames?.[0]?.message : messages?.[0])?.content;
-    if (content?.[0]?.text !== text) return;
+    if (content?.[0]?.text !== text || !compatible(pi, window.block)) return;
     content[0] = window.block;
     if (messages) addCompactionBeta(body);
-  } else if (input) {
-    const i = input.findIndex((u) => isUser(u) && u.content.length === 1 && u.content[0].text === text);
-    if (i >= 0) input.splice(i, 1, ...window.users, window.item);
+    return saved;
   }
+  if (input) {
+    const i = input.findIndex((u) => isUser(u) && u.content.length === 1 && u.content[0].text === text);
+    if (i < 0) return false;
+    // A verification failure could instead refer to retained encrypted reasoning.
+    const ambiguous = input.some((item) => 'encrypted_content' in item && item.encrypted_content);
+    input.splice(i, 1, ...window.users, window.item);
+    return ambiguous ? undefined : saved;
+  }
+  return false;
 }
 
 // Direct registry requests bypass Pi's image filter.
@@ -208,7 +227,9 @@ export async function handoff(
   const [provider, , , id] = JSON.parse(native);
   if (provider !== 'openai-codex' && provider !== 'openai') throw new Error('Unknown checkpoint provider');
   const model = ctx.modelRegistry.find(provider, id);
-  if (!model || route(model) !== native || !('item' in window)) throw new Error('Original model unavailable');
+  if (!model) return;
+  if (route(model) !== native || !('item' in window)) throw new Error('Original route changed');
+  if (!ctx.modelRegistry.hasConfiguredAuth(model)) return;
   const result = await request(
     pi,
     ctx,
@@ -224,8 +245,10 @@ export async function handoff(
       },
     },
   );
+  if (rejected(result, { native, window })) return false;
   const summary = contentText(result.content, '').trim();
-  if (result.stopReason !== 'stop' || !summary) throw new Error('Incomplete handoff');
+  if (result.stopReason !== 'stop' || !readable(summary) || result.content.some((c) => c.type === 'toolCall'))
+    throw new Error('Incomplete handoff');
   return summary;
 }
 
@@ -241,13 +264,15 @@ export async function compact(
   let item: Item | undefined;
   let block: Block | undefined;
   let users: User[] = [];
+  let inserted: ReturnType<typeof restore> = undefined;
   const prefix = pi.getSettings().images?.blockImages ? messages.map(withoutImages) : messages;
   const result = await request(pi, ctx, model, prefix, {
     signal,
     reasoning: ctx.thinkingLevel === 'off' ? undefined : ctx.thinkingLevel,
     sessionId: ctx.sessionManager.getSessionId(),
     onPayload(payload) {
-      restore(payload, model, previous);
+      inserted = restore(pi, payload, model, previous);
+      if (inserted === false) throw new Error('Missing checkpoint position');
       const body = payload as Request;
       if (body.messages) addCompactionBeta(body);
       if (body.frames || body.messages) return { ...body, compaction: { type: 'summarize' } };
@@ -279,6 +304,7 @@ export async function compact(
     ctx.ui.notify(result.errorMessage!, 'error');
     return { cancel: true as const };
   }
+  if (inserted && rejected(result, inserted)) return { rejected: true as const };
   const native = route(model);
   // Pi 1.10 reports Anthropic's compaction stop reason as an error.
   if (result.rawStopReason === 'compaction') {
