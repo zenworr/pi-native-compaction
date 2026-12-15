@@ -1,6 +1,6 @@
 {
   "name": "pi-native-compaction",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Provider-native compaction and branch history for Pi",
   "type": "module",
   "license": "MIT",

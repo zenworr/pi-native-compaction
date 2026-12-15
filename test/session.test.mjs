@@ -63,6 +63,7 @@ async function fixture(t, model, options = {}) {
     handoffs = [],
     native = [];
   const sm = SessionManager.create(dir, dir);
+  options.seed?.(sm);
   const old = sm.appendMessage(user('Old evidence A820'));
   sm.appendMessage(assistant(model, 'Earlier work.'));
   if (options.image) sm.appendMessage(user([{ type: 'image', mimeType: 'image/png', data: 'secret-image' }]));
@@ -97,6 +98,7 @@ async function fixture(t, model, options = {}) {
         stream.end();
         return;
       }
+      options.inspect?.(messages);
       const tools = getCurrentTools(messages).map((t) => t.name);
       const chat = messages
         .filter((x) => x.role !== 'system')
@@ -232,6 +234,37 @@ async function fixture(t, model, options = {}) {
       return session;
     },
   };
+}
+
+for (const model of [claude, anthropic]) {
+  test(`${model.provider}: retired recall never reaches tool changes after reload or during compaction`, async (t) => {
+    const requests = [];
+    const f = await fixture(t, model, {
+      seed(sm) {
+        sm.appendMessage({
+          role: 'system', content: '', timestamp: Date.now(),
+          toolsAdded: [{ name: 'recall', description: 'Old search', parameters: { type: 'object' } }],
+        });
+        sm.appendMessage(user('Earlier task'));
+        sm.appendCompaction('Old summary', null, 50000);
+      },
+      inspect(messages) {
+        requests.push(messages.filter((m) => m.role === 'system').flatMap((m) =>
+          [...(m.toolsAdded ?? []), ...(m.toolsRemoved ?? [])].map((t) => t.name)));
+      },
+    });
+    await f.session.reload();
+    await f.session.prompt('Continue.');
+    await f.session.compact();
+    assert.equal(f.native.length, 1);
+    const session = await f.reopen(model);
+    await session.prompt('Continue again.');
+    assert.equal(requests.length, 3);
+    for (const names of requests) assert(!names.includes('recall'), JSON.stringify(requests));
+    assert.deepEqual(f.sent.map((r) => r.tools), [['history_file'], ['history_file']]);
+    assert.equal(f.sm.getBranch()[0].message.toolsAdded[0].name, 'recall');
+    assert.equal(f.sm.getBranch().find((e) => e.type === 'compaction').systemMessage.toolsAdded[0].name, 'recall');
+  });
 }
 
 for (const model of [codex, claude, anthropic]) {

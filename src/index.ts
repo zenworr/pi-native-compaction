@@ -6,6 +6,7 @@ import {
   estimateTokens,
   SettingsManager,
   type CompactionEntry,
+  type ContextWithSystemEvent,
   type ExtensionAPI,
   type ExtensionContext,
   type SessionEntry,
@@ -67,6 +68,27 @@ function unchanged(sm: ExtensionContext['sessionManager'], anchor: string) {
   return false;
 }
 
+// Pi replays tool changes from saved 0.2 sessions. Claude can reject even a
+// removal of an unknown tool. Only edit request copies, never the saved snapshot.
+function omitRetiredRecall(pi: ExtensionAPI, messages: ContextWithSystemEvent['messages']) {
+  const recall = (tool: { name: string }) => tool.name === 'recall';
+  let retired = false;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role !== 'system' || !(m.toolsAdded?.some(recall) || m.toolsRemoved?.some(recall))) continue;
+    if (!retired && pi.getAllTools().some(recall)) return; // Another extension owns this name.
+    retired = true;
+    const { toolsAdded, toolsRemoved, ...rest } = m;
+    const added = toolsAdded?.filter((t) => !recall(t));
+    const removed = toolsRemoved?.filter((t) => !recall(t));
+    messages[i] = {
+      ...rest,
+      ...(added?.length ? { toolsAdded: added } : {}),
+      ...(removed?.length ? { toolsRemoved: removed } : {}),
+    };
+  }
+}
+
 function start(pi: ExtensionAPI, ctx: ExtensionContext, model: Model<Api>, keep: number) {
   const sm = ctx.sessionManager;
   // Let Pi project edits and message types, but don't index months of archived entries.
@@ -108,6 +130,7 @@ function start(pi: ExtensionAPI, ctx: ExtensionContext, model: Model<Api>, keep:
   const release = registerSessionResourceCleanup((id) => {
     if (!id || id === sessionId) controller.abort();
   });
+  omitRetiredRecall(pi, prefix);
   const result = compact(pi, ctx, model, convertToLlm(prefix), previous, keep, controller.signal)
     .catch(() => undefined)
     .finally(release);
@@ -171,6 +194,7 @@ export default function nativeCompaction(pi: ExtensionAPI) {
   }
 
   pi.on('context_with_system', async ({ messages }, ctx) => {
+    omitRetiredRecall(pi, messages);
     const cut = messages.findIndex((m) => m.role === 'compactionSummary');
     const message = messages[cut];
     if (message?.role !== 'compactionSummary') return;

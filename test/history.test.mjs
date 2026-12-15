@@ -109,6 +109,25 @@ test('a saved legacy tool selection neither restores recall nor hides history_fi
   assert.equal(f.session.getActiveToolNames().filter((n) => n === 'history_file').length, 1);
 });
 
+test('uncompacted tool changes preserve unrelated declarations, calls and registered recall tools', async (t) => {
+  const recall = { name: 'recall', description: 'Old search', parameters: { type: 'object' } };
+  const other = { ...recall, name: 'other' };
+  const head = { role: 'system', content: 'base', timestamp: 0, toolsAdded: [recall, other] };
+  const change = { role: 'system', content: 'update', timestamp: 3, toolsRemoved: [{ name: 'other' }, { name: 'recall' }] };
+  const history = [assistant([{ type: 'toolCall', id: 'r', name: 'recall', arguments: {} }]), result('recall', 'old', 'r')];
+  const messages = [head, ...history, change];
+  for (const registered of [false, true]) {
+    const extra = registered ? [(pi) => pi.registerTool({ ...recall, label: 'Search', execute: async () => ({ content: [] }) })] : [];
+    const f = await fixture((sm) => sm.appendMessage(user('example')), extra);
+    t.after(f.close);
+    if (registered) f.session.setActiveToolsByName(['history_file']);
+    const sent = await f.session.extensionRunner.emitContext(messages);
+    assert.deepEqual(sent, registered ? messages : [
+      { ...head, toolsAdded: [other] }, ...history, { ...change, toolsRemoved: [{ name: 'other' }] },
+    ]);
+  }
+});
+
 test('whole branch in chronological order across compactions, edits and navigation', async (t) => {
   const { sm, files, start } = setup(t);
   const root = sm.appendMessage(user('first'));

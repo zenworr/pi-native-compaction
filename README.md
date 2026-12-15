@@ -20,4 +20,4 @@ Compaction is automatic. `/compact` runs it now. `/compact <instructions>` reque
 
 Codex, OpenAI Responses and Anthropic support native checkpoints. Claude Code requires [this provider fork](https://github.com/zenworr/pi-claude-code). Other providers use Pi’s summaries. Background requests consume quota.
 
-**Upgrading from 0.2?** Replace `recall` with `history_file` in any tool lists or exclusions.
+**Upgrading from 0.2?** Replace `recall` with `history_file` in any tool lists or exclusions. If Claude rejects an old session with `tool_reference_unresolved` for `recall`, update to 0.3.4 or newer, run `/reload` and retry. No session edits or new compaction needed.
