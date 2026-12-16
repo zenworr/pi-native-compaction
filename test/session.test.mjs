@@ -8,6 +8,7 @@ import { createAssistantMessageEventStream, getCurrentTools, toToolDeclaration }
 import { getBuiltinModel } from '@earendil-works/pi-ai/providers/all';
 import {
   createAgentSession,
+  createCodemodeExtension,
   DefaultResourceLoader,
   getLatestCompactionEntry,
   ModelRuntime,
@@ -74,6 +75,7 @@ async function fixture(t, model, options = {}) {
   if (options.image) sm.appendMessage(user([{ type: 'image', mimeType: 'image/png', data: 'secret-image' }]));
   sm.appendMessage(user('Next task'));
   sm.appendMessage(assistant(model, 'Retained answer. '.repeat(24)));
+  if (options.wireKey) sm.resetLeaf(); // Start without synthetic history, as in a fresh session.
   const settingsManager = SettingsManager.inMemory({
     compaction: {
       enabled: options.enabled ?? true,
@@ -83,6 +85,7 @@ async function fixture(t, model, options = {}) {
     },
     images: { blockImages: Boolean(options.image) },
     cacheWarming: 'off',
+    ...(options.codeOnly ? { defaultTools: ['+codemode'], codemode: { mode: 'only' } } : {}),
     retry: { enabled: true, baseDelayMs: 1, maxRetries: 1 },
   });
   const runtime = await ModelRuntime.create({
@@ -125,7 +128,9 @@ async function fixture(t, model, options = {}) {
                 ...chat.map((x) => ({ ...x, content: x.content.map((c) => ({ ...c, type: 'input_text' })) })),
               ],
             };
-      const request = (await opts.onPayload?.(payload, m)) ?? payload;
+      const request = options.wireKey
+        ? await anthropicRequest(m, messages, opts, options.wireKey)
+        : (await opts.onPayload?.(payload, m)) ?? payload;
       let reply;
       if (request.compaction || request.input?.at(-1).type === 'compaction_trigger') {
         native.push({ request, signal: opts.signal, disableContinuation: opts.disableContinuation });
@@ -205,6 +210,7 @@ async function fixture(t, model, options = {}) {
       systemPromptOverride: () => 'Synthetic test.',
       additionalExtensionPaths: [join(import.meta.dirname, '../src/index.ts')],
       extensionFactories: [
+        ...(options.codeOnly ? [createCodemodeExtension({ models: false })] : []),
         (pi) => {
           if (options.context) pi.on('context', options.context);
           if (options.lookup) pi.registerTool({ ...lookup, label: 'Lookup', execute: async () => assert.fail() });
@@ -220,7 +226,7 @@ async function fixture(t, model, options = {}) {
       agentDir: dir,
       sessionManager: manager,
       settingsManager,
-      noTools: 'builtin',
+      noTools: options.wireKey ? undefined : 'builtin',
       resourceLoader,
     });
     await session.bindExtensions({
@@ -229,7 +235,7 @@ async function fixture(t, model, options = {}) {
       onError: (e) => errors.push(e.error),
     });
     const active = options.lookup ? ['history_file', lookup.name] : ['history_file'];
-    assert.deepEqual(session.getActiveToolNames().sort(), active);
+    if (!options.wireKey) assert.deepEqual(session.getActiveToolNames().sort(), active);
     return session;
   };
   let session = await open(model, sm);
@@ -586,6 +592,99 @@ for (const model of [claude, anthropic]) {
     });
   }
 }
+
+// Exercise the real serializer, including OAuth name mapping and strict schemas.
+// Stop in onPayload: neither credentials nor a network connection are needed.
+async function anthropicRequest(model, messages, opts, apiKey) {
+  const { streamSimple } = await import('@earendil-works/pi-ai/api/anthropic-messages');
+  let request;
+  const result = await streamSimple(model, { messages }, {
+    apiKey,
+    sessionId: opts.sessionId,
+    reasoning: opts.reasoning,
+    disableContinuation: opts.disableContinuation,
+    fetch: async () => assert.fail('Unexpected provider request'),
+    async onPayload(payload) {
+      request = (await opts.onPayload?.(payload, model)) ?? payload;
+      throw new Error('Captured before transport');
+    },
+  }).result();
+  assert(request, result.errorMessage);
+  return request;
+}
+
+for (const [auth, wireKey, history] of [['OAuth', 'sk-ant-oat-offline', true], ['API key', 'offline', false]]) {
+  test(`anthropic ${auth}: compaction reuses the serialized session prefix, including after a checkpoint`, async (t) => {
+    const model = { ...getBuiltinModel('anthropic', 'claude-opus-5-5'), contextWindow: 10000 };
+    const f = await fixture(t, model, {
+      wireKey,
+      enabled: true,
+      answer: (m, _, n) => assistant(m, 'Reply. '.repeat(60), n === 3 ? 8400 : 100),
+    });
+    if (!history) f.session.setActiveToolsByName(f.session.getActiveToolNames().filter(n => n !== 'history_file'));
+    for (let i = 0; i < 2; i++) {
+      await f.session.prompt('Start.');
+      await f.session.prompt('More.');
+      await f.session.prompt('Continue.');
+      // Prefetch starts before Pi persists the third reply, so the first
+      // cut ends at the *second* request. Manual compaction sees all replies.
+      assert.equal(f.native.length, 1);
+      await f.session.compact();
+      assert.equal(f.native.length, i + 1);
+      const warm = f.sent.at(i === 0 ? -2 : -1);
+      const cut = f.native.at(-1).request;
+      assert(warm.tools.some(t => t.strict && t.name.toLowerCase() === 'read'));
+      assert(warm.system.some(b => b.text.includes('Synthetic test.')));
+      if (i) {
+        assert.deepEqual(warm.messages[0].content[0], block);
+        assert.equal(JSON.stringify(warm.messages).includes('history_file includes messages'), history);
+      }
+      assert.deepEqual(cut.compaction, { type: 'summarize' });
+      assert.deepEqual(cut.betas, [...new Set([...warm.betas, 'compact-2026-09-04'])]);
+      // Compare serialized values, not just tool names or unordered object keys.
+      for (const key of ['tools', 'system', 'messages', 'thinking', 'output_config'])
+        assert.equal(JSON.stringify(cut[key]), JSON.stringify(warm[key]), key);
+    }
+  });
+}
+
+test('anthropic: tool changes in the retained tail update only the declarations in the compacted prefix', async (t) => {
+  const model = getBuiltinModel('anthropic', 'claude-opus-5-5');
+  const f = await fixture(t, model, {
+    wireKey: 'sk-ant-oat-offline',
+    enabled: false,
+    keepRecentTokens: 2000,
+    answer: (m, _, n) => assistant(m, 'Reply. '.repeat(n === 2 ? 1500 : 60)),
+  });
+  const all = f.session.getActiveToolNames();
+  f.session.setActiveToolsByName(all.filter(n => n !== 'edit'));
+  await f.session.prompt('Start.');
+  await f.session.prompt('More.');
+  f.session.setActiveToolsByName(all.filter(n => n !== 'write'));
+  await f.session.prompt('Private tail marker.');
+  await f.session.compact();
+  const warm = f.sent.at(-1), cut = f.native[0].request;
+  assert(warm.tools.some(t => t.name === 'Edit'));
+  assert(!warm.tools.some(t => t.name === 'Write'));
+  assert.deepEqual(cut.tools, warm.tools);
+  assert.doesNotMatch(JSON.stringify(cut.messages), /Private tail marker/);
+});
+
+test('anthropic: Code Mode only keeps hidden declarations out of native compaction', async (t) => {
+  const model = getBuiltinModel('anthropic', 'claude-opus-5-5');
+  const f = await fixture(t, model, {
+    wireKey: 'offline',
+    enabled: false,
+    codeOnly: true,
+    answer: m => assistant(m, 'Reply. '.repeat(60)),
+  });
+  await f.session.prompt('Start.');
+  await f.session.compact();
+  const warm = f.sent[0], cut = f.native[0].request;
+  assert(warm.tools.some(t => t.name === 'codemode'));
+  assert(!warm.tools.some(t => t.name === 'read'));
+  assert.deepEqual(cut.tools, warm.tools);
+});
 
 test('anthropic: a repeated cut summarizes the signed block outside message threads', async (t) => {
   const f = await fixture(t, anthropic, { enabled: false });
