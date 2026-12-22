@@ -1,5 +1,8 @@
 # pi-native-compaction
 
+> [!NOTE]
+> **Archived.** [Bitter Pi](https://github.com/zenworr/bitter-pi) now provides [Checkpoints](https://github.com/zenworr/bitter-pi/blob/main/docs/context.md#checkpoints) for provider-native compaction and [History](https://github.com/zenworr/bitter-pi/blob/main/docs/context.md#history) for reading earlier messages and tool results.
+
 Native checkpoints for [Pi](https://pi.dev). Switch models without starting over. Text handoffs are generated on demand.
 
 ## Install
